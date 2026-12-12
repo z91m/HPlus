@@ -46,7 +46,7 @@
 #import <YouTubeHeader/YTTypeStyle.h>
 #import <YouTubeHeader/YTModularPlayerBarController.h>
 #import <dlfcn.h>
-#import <PSHeader/Misc.h>
+#import <YouTubeHeader/Misc.h>
 #import <SystemConfiguration/SystemConfiguration.h>
 #import <netinet/in.h>
 #import <YouTubeHeader/YTAppViewControllerImpl.h>
