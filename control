@@ -1,9 +1,9 @@
-Package: dev.hamad.hplus
+Package: com.HPlus.tweak
 Name: HPlus
 Version: 1.0.0
 Architecture: iphoneos-arm
-Description: A lightweight YouTube enhancer
-Maintainer: Hamad
-Author: Hamad
+Description: Modular YouTube iOS tweak.
+Maintainer: HPlus
+Author: HPlus
 Section: Tweaks
-Depends: mobilesubstrate (>= 0.9.5000), firmware (>= 14.0)
+Depends: mobilesubstrate
