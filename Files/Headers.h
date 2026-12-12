@@ -308,6 +308,13 @@
 #define YT_BUNDLE_ID @"com.google.ios.youtube"
 #define YT_NAME @"YouTube"
 
+@interface _ASDisplayView : UIView
+@property (nonatomic, strong, readwrite) ASDisplayNode *keepalive_node;
+- (void)postManager:(UILongPressGestureRecognizer *)sender;
+- (void)savePFP:(UILongPressGestureRecognizer *)sender;
+- (void)commentManager:(UILongPressGestureRecognizer *)sender;
+@end
+
 @interface MDCInkView : UIView
 @end
 
