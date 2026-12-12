@@ -7,9 +7,9 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME := HPlus
 
-HPlus_FILES := $(wildcard File/*.x)
-HPlus_INSTALL_PATH = /Library/MobileSubstrate/DynamicLibraries
-HPlus_CFLAGS := -fobjc-arc
-HPlus_FRAMEWORKS := UIKit Foundation QuartzCore Photos
+$(TWEAK_NAME)_FRAMEWORKS = UIKit Foundation AudioToolbox MediaPlayer
+$(TWEAK_NAME)_CFLAGS = -fobjc-arc
+$(TWEAK_NAME)_FILES = $(wildcard Files/*.x)
+$(TWEAK_NAME)_INSTALL_PATH = /Library/MobileSubstrate/DynamicLibraries
 
 include $(THEOS_MAKE_PATH)/tweak.mk
