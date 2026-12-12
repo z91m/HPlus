@@ -1306,6 +1306,12 @@ static void HPlusPresentMenu(YTPlayerViewController *player, NSArray <HPlusMenuI
 // Remux a SABR audio track (fragmented mp4) to a clean m4a container, full length.
 - (void)exportSABRAudioURL:(NSURL *)audioURL toURL:(NSURL *)outputURL presenter:(UIViewController *)presenter {
     [self updateProgressTitle:LOC(@"FINA_VIDEO") progress:0.985f];
+    if (!audioURL.isFileURL || ![[NSFileManager defaultManager] fileExistsAtPath:audioURL.path]) {
+        [self failWithError:[NSError errorWithDomain:@"HPlus" code:24 userInfo:@{NSLocalizedDescriptionKey: LOC(@"DOWNLOAD_FAILED")}]];
+        return;
+    }
+    [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+    self.destinationURL = outputURL; // cancellation/failure must remove a partial export
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:audioURL options:nil];
     AVAssetExportSession *exportSession = [AVAssetExportSession exportSessionWithAsset:asset presetName:AVAssetExportPresetAppleM4A];
     if (!exportSession) {
@@ -1324,6 +1330,12 @@ static void HPlusPresentMenu(YTPlayerViewController *player, NSArray <HPlusMenuI
             self.exporter = nil;
             if (self.cancelled || exportSession.status == AVAssetExportSessionStatusCancelled) return;
             if (exportSession.status == AVAssetExportSessionStatusCompleted) {
+                NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:outputURL.path error:nil];
+                unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+                if (size == 0) {
+                    [self failWithError:[NSError errorWithDomain:@"HPlus" code:25 userInfo:@{NSLocalizedDescriptionKey: LOC(@"DOWNLOAD_FAILED")}]];
+                    return;
+                }
                 [self completeWithFileURL:outputURL isVideo:NO presenter:presenter];
             } else {
                 [self failWithError:exportSession.error ?: [NSError errorWithDomain:@"HPlus" code:23 userInfo:@{NSLocalizedDescriptionKey: LOC(@"DOWNLOAD_FAILED")}]];
@@ -1440,6 +1452,8 @@ static void HPlusPresentMenu(YTPlayerViewController *player, NSArray <HPlusMenuI
 - (void)mergeVideoURL:(NSURL *)videoURL audioURL:(NSURL *)audioURL fileName:(NSString *)fileName outputExtension:(NSString *)outputExtension durationMs:(unsigned long long)durationMs presenter:(UIViewController *)presenter {
     [self updateProgressTitle:LOC(@"MERGING_VID") progress:0.985f];
     NSURL *outputURL = HPlusUniqueFileURL(fileName, outputExtension.length ? outputExtension : @"mp4");
+    [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+    self.destinationURL = outputURL; // track the mux output so cancel/failure cannot leave a partial file
     if (durationMs == 0) durationMs = HPlusDurationMsForURL(videoURL);
 
     if (HPlusVideoFileCanUseAVFoundation(outputURL)) {
@@ -1498,6 +1512,12 @@ static void HPlusPresentMenu(YTPlayerViewController *player, NSArray <HPlusMenuI
             self.exporter = nil;
             if (self.cancelled || exporter.status == AVAssetExportSessionStatusCancelled) return;
             if (exporter.status == AVAssetExportSessionStatusCompleted) {
+                NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:outputURL.path error:nil];
+                unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+                if (size == 0) {
+                    [self failWithError:[NSError errorWithDomain:@"HPlus" code:26 userInfo:@{NSLocalizedDescriptionKey: @"Merged video file is empty"}]];
+                    return;
+                }
                 [self completeWithFileURL:outputURL isVideo:YES presenter:presenter];
             } else {
                 [self failWithError:exporter.error ?: [NSError errorWithDomain:@"HPlus" code:6 userInfo:@{NSLocalizedDescriptionKey: @"Merge failed"}]];
@@ -1507,11 +1527,21 @@ static void HPlusPresentMenu(YTPlayerViewController *player, NSArray <HPlusMenuI
 }
 
 - (void)completeWithFileURL:(NSURL *)fileURL isVideo:(BOOL)isVideo presenter:(UIViewController *)presenter {
-    if (self.cancelled) return;
+    if (self.cancelled || !fileURL) return;
     self.active = NO;
     [self updateProgressTitle:LOC(@"DOWNLOAD_COMPLETED") progress:1.0f];
     if (self.progressPill) { [self.progressPill dismiss]; self.progressPill = nil; }
 
+    // Retain the completed output while removing intermediate video/audio tracks.
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSURL *temporaryURL in @[self.videoTempURL ?: (id)NSNull.null, self.audioTempURL ?: (id)NSNull.null, self.destinationURL ?: (id)NSNull.null]) {
+        if (![temporaryURL isKindOfClass:NSURL.class]) continue;
+        if ([temporaryURL.path isEqualToString:fileURL.path]) continue;
+        [fm removeItemAtURL:temporaryURL error:nil];
+    }
+    self.videoTempURL = nil;
+    self.audioTempURL = nil;
+    self.destinationURL = nil;
     HPlusHandlePostDownloadFile(fileURL, isVideo, presenter);
 }
 
