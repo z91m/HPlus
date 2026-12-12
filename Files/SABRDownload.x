@@ -40,11 +40,18 @@ static NSUInteger SABRReadUMPVarint(const uint8_t *b, NSUInteger len, NSUInteger
     if (pos >= len) return 0;
     uint8_t pfx = b[pos]; int size = 1;
     if (pfx >= 0xF0) size = 5; else if (pfx >= 0xE0) size = 4; else if (pfx >= 0xC0) size = 3; else if (pfx >= 0x80) size = 2;
-    if (pos + size > len) return 0;
-    uint64_t r = 0; int sh = 0;
-    if (size != 5) { sh = 8 - size; r = pfx & ((1u << sh) - 1); }
-    for (int i = 1; i < size; i++) { r |= ((uint64_t)b[pos + i]) << sh; sh += 8; }
-    *out = r; return (NSUInteger)size;
+    if ((NSUInteger)size > len - pos) return 0;
+    // The first byte contributes 7/6/5/4/4 payload bits for lengths 1..5.
+    // In the five-byte form the low nibble is data (the 0xF0 prefix is not).
+    int firstBits = (size == 1) ? 7 : (size == 2) ? 6 : (size == 3) ? 5 : 4;
+    uint64_t r = (uint64_t)(pfx & ((1u << firstBits) - 1));
+    int sh = firstBits;
+    for (int i = 1; i < size; i++) {
+        r |= ((uint64_t)b[pos + i]) << sh;
+        sh += 8;
+    }
+    if (out) *out = r;
+    return (NSUInteger)size;
 }
 
 // UMP part type IDs (LuanRT/googlevideo ump_part_id.proto).
@@ -64,20 +71,30 @@ typedef NS_ENUM(NSInteger, SABRPartType) {
 // SABR_REDIRECT (part 43) payload: #1 = the replacement videoplayback URL (string).
 static const uint64_t kSABRRedirectURL = 1;
 
-// Parse a UMP stream, invoking `handler` per part with (type, payload). Returns
-// bytes consumed. Payload for MEDIA parts still includes the leading headerId
-// varint (caller strips it).
-static NSUInteger SABRParseUMP(NSData *data, void (^handler)(uint64_t type, const uint8_t *payload, NSUInteger size)) {
-    const uint8_t *b = (const uint8_t *)data.bytes; NSUInteger len = data.length, pos = 0;
+// Parse a complete UMP stream, invoking `handler` per part with (type, payload).
+// Returns NO for truncated/malformed framing and reports the consumed byte count.
+// Payload for MEDIA parts still includes the leading headerId varint (caller strips it).
+static BOOL SABRParseUMP(NSData *data, void (^handler)(uint64_t type, const uint8_t *payload, NSUInteger size), NSUInteger *bytesConsumed) {
+    const uint8_t *b = (const uint8_t *)data.bytes;
+    NSUInteger len = data.length, pos = 0;
     while (pos < len) {
-        uint64_t type = 0, size = 0;
-        NSUInteger c1 = SABRReadUMPVarint(b, len, pos, &type); if (!c1) break; pos += c1;
-        NSUInteger c2 = SABRReadUMPVarint(b, len, pos, &size); if (!c2) break; pos += c2;
-        if (pos + size > len) break;
-        if (handler) handler(type, b + pos, (NSUInteger)size);
-        pos += (NSUInteger)size;
+        uint64_t type = 0, size64 = 0;
+        NSUInteger c1 = SABRReadUMPVarint(b, len, pos, &type);
+        if (!c1) { if (bytesConsumed) *bytesConsumed = pos; return NO; }
+        pos += c1;
+        NSUInteger c2 = SABRReadUMPVarint(b, len, pos, &size64);
+        if (!c2) { if (bytesConsumed) *bytesConsumed = pos; return NO; }
+        pos += c2;
+        if (size64 > (uint64_t)(len - pos) || size64 > (uint64_t)NSUIntegerMax) {
+            if (bytesConsumed) *bytesConsumed = pos;
+            return NO;
+        }
+        NSUInteger partSize = (NSUInteger)size64;
+        if (handler) handler(type, b + pos, partSize);
+        pos += partSize;
     }
-    return pos;
+    if (bytesConsumed) *bytesConsumed = pos;
+    return YES;
 }
 
 #pragma mark - SABR protobuf field map
@@ -153,14 +170,19 @@ static const int kProtoWire32Bit           = 5;
 
 // Read a base-128 varint. Returns bytes consumed (0 on malformed/truncated input).
 static NSUInteger SABRReadProtoVarint(const uint8_t *b, NSUInteger len, NSUInteger pos, uint64_t *out) {
-    uint64_t v = 0; int sh = 0; NSUInteger start = pos;
-    while (pos < len) {
-        uint8_t by = b[pos++];
-        v |= ((uint64_t)(by & 0x7f)) << sh;
-        if (!(by & 0x80)) { if (out) *out = v; return pos - start; }
-        sh += 7; if (sh >= 64) return 0;
+    uint64_t value = 0;
+    NSUInteger start = pos;
+    for (int index = 0; index < 10 && pos < len; index++) {
+        uint8_t byte = b[pos++];
+        // A uint64 varint's tenth byte may contain only bit 0 and may not continue.
+        if (index == 9 && ((byte & 0xFE) != 0)) return 0;
+        value |= ((uint64_t)(byte & 0x7F)) << (index * 7);
+        if ((byte & 0x80) == 0) {
+            if (out) *out = value;
+            return pos - start;
+        }
     }
-    return 0;
+    return 0; // truncated or longer than the maximum ten bytes
 }
 
 static void SABRAppendProtoVarint(NSMutableData *d, uint64_t v) {
@@ -184,12 +206,17 @@ static BOOL SABRIterateTopLevel(NSData *data, BOOL (^handler)(uint64_t field, in
     while (pos < len) {
         NSUInteger fieldStart = pos;
         uint64_t key = 0; NSUInteger kc = SABRReadProtoVarint(b, len, pos, &key); if (!kc) return NO; pos += kc;
-        uint64_t field = key >> 3; int wire = key & 0x7;
+        uint64_t field = key >> 3; int wire = (int)(key & 0x7);
+        if (field == 0 || field > 0x1FFFFFFF) return NO;
         NSUInteger payloadStart = pos, payloadLen = 0;
         if (wire == kProtoWireVarint) { uint64_t v; NSUInteger c = SABRReadProtoVarint(b, len, pos, &v); if (!c) return NO; payloadLen = c; pos += c; }
-        else if (wire == kProtoWire64Bit) { if (pos + 8 > len) return NO; payloadLen = 8; pos += 8; }
-        else if (wire == kProtoWireLengthDelimited) { uint64_t l; NSUInteger c = SABRReadProtoVarint(b, len, pos, &l); if (!c || pos + c + l > len) return NO; payloadStart = pos + c; payloadLen = (NSUInteger)l; pos += c + l; }
-        else if (wire == kProtoWire32Bit) { if (pos + 4 > len) return NO; payloadLen = 4; pos += 4; }
+        else if (wire == kProtoWire64Bit) { if (len - pos < 8) return NO; payloadLen = 8; pos += 8; }
+        else if (wire == kProtoWireLengthDelimited) {
+            uint64_t l = 0; NSUInteger c = SABRReadProtoVarint(b, len, pos, &l);
+            if (!c || l > (uint64_t)(len - pos - c) || l > (uint64_t)NSUIntegerMax) return NO;
+            payloadStart = pos + c; payloadLen = (NSUInteger)l; pos += c + (NSUInteger)l;
+        }
+        else if (wire == kProtoWire32Bit) { if (len - pos < 4) return NO; payloadLen = 4; pos += 4; }
         else return NO;
         if (handler && !handler(field, wire, fieldStart, pos, payloadStart, payloadLen)) return YES;
     }
@@ -200,12 +227,12 @@ static BOOL SABRIterateTopLevel(NSData *data, BOOL (^handler)(uint64_t field, in
 static BOOL SABRReadVarintField(NSData *msg, uint64_t field, uint64_t *out) {
     const uint8_t *b = (const uint8_t *)msg.bytes; NSUInteger len = msg.length;
     __block BOOL got = NO; __block uint64_t val = 0;
-    SABRIterateTopLevel(msg, ^BOOL(uint64_t f, int w, NSUInteger fs, NSUInteger fe, NSUInteger ps, NSUInteger pl) {
-        if (f == field && w == kProtoWireVarint) { uint64_t v = 0; if (SABRReadProtoVarint(b, len, ps, &v)) { val = v; got = YES; return NO; } }
+    BOOL parsed = SABRIterateTopLevel(msg, ^BOOL(uint64_t f, int w, NSUInteger fs, NSUInteger fe, NSUInteger ps, NSUInteger pl) {
+        if (!got && f == field && w == kProtoWireVarint) { uint64_t v = 0; if (SABRReadProtoVarint(b, len, ps, &v)) { val = v; got = YES; } }
         return YES;
     });
-    if (got && out) *out = val;
-    return got;
+    if (parsed && got && out) *out = val;
+    return parsed && got;
 }
 
 // Return a copy of `msg` with varint `field` set to `value` (replacing an existing
@@ -219,7 +246,7 @@ static NSData *SABRSetVarintField(NSData *msg, uint64_t field, uint64_t value) {
         else [out appendBytes:b + fs length:fe - fs];
         return YES;
     });
-    if (!ok) return [msg copy]; // don't corrupt a body we can't parse
+    if (!ok) return nil; // malformed nested message: fail rather than silently skip player_time update
     if (!replaced) SABRAppendVarintField(out, field, value);
     return out;
 }
@@ -239,12 +266,13 @@ static NSData *SABRSetVarintField(NSData *msg, uint64_t field, uint64_t value) {
 static YMSABRFormat *SABRParseFormatId(NSData *fmt) {
     YMSABRFormat *r = [YMSABRFormat new]; r.xtags = [NSData data];
     const uint8_t *b = (const uint8_t *)fmt.bytes; NSUInteger len = fmt.length;
-    SABRIterateTopLevel(fmt, ^BOOL(uint64_t f, int w, NSUInteger fs, NSUInteger fe, NSUInteger ps, NSUInteger pl) {
+    BOOL parsed = SABRIterateTopLevel(fmt, ^BOOL(uint64_t f, int w, NSUInteger fs, NSUInteger fe, NSUInteger ps, NSUInteger pl) {
         if (f == kSABRFmtItag && w == kProtoWireVarint)    { uint64_t v = 0; if (SABRReadProtoVarint(b, len, ps, &v)) r.itag = v; }
         else if (f == kSABRFmtLastMod && w == kProtoWireVarint) { uint64_t v = 0; if (SABRReadProtoVarint(b, len, ps, &v)) r.lastModified = v; }
         else if (f == kSABRFmtXtags && w == kProtoWireLengthDelimited)   { r.xtags = [fmt subdataWithRange:NSMakeRange(ps, pl)]; }
         return YES;
     });
+    if (!parsed || r.itag == 0) return nil;
     return r;
 }
 
@@ -255,28 +283,33 @@ static YMSABRFormat *SABRParseFormatId(NSData *fmt) {
 // lastModified, xtags} as one consistent triple so server-side matching lines up.
 static YMSABRFormat *SABRResolveFormat(NSData *body, uint64_t itag) {
     YMSABRFormat *result = [YMSABRFormat new];
-    SABRIterateTopLevel(body, ^BOOL(uint64_t f5, int w5, NSUInteger fs, NSUInteger fe, NSUInteger ps5, NSUInteger pl5) {
+    __block BOOL nestedMalformed = NO;
+    BOOL bodyParsed = SABRIterateTopLevel(body, ^BOOL(uint64_t f5, int w5, NSUInteger fs, NSUInteger fe, NSUInteger ps5, NSUInteger pl5) {
         if (f5 != kSABRReqUstreamerConfig || w5 != kProtoWireLengthDelimited) return YES;
         NSData *avail = [body subdataWithRange:NSMakeRange(ps5, pl5)];
-        SABRIterateTopLevel(avail, ^BOOL(uint64_t f1, int w1, NSUInteger fs1, NSUInteger fe1, NSUInteger ps1, NSUInteger pl1) {
+        BOOL availParsed = SABRIterateTopLevel(avail, ^BOOL(uint64_t f1, int w1, NSUInteger fs1, NSUInteger fe1, NSUInteger ps1, NSUInteger pl1) {
             if (f1 != kSABRAvailInner || w1 != kProtoWireLengthDelimited) return YES;
             NSData *inner = [avail subdataWithRange:NSMakeRange(ps1, pl1)];
-            SABRIterateTopLevel(inner, ^BOOL(uint64_t f6, int w6, NSUInteger fs6, NSUInteger fe6, NSUInteger ps6, NSUInteger pl6) {
+            BOOL innerParsed = SABRIterateTopLevel(inner, ^BOOL(uint64_t f6, int w6, NSUInteger fs6, NSUInteger fe6, NSUInteger ps6, NSUInteger pl6) {
                 if (f6 != kSABRAvailList || w6 != kProtoWireLengthDelimited) return YES;
                 YMSABRFormat *fmt = SABRParseFormatId([inner subdataWithRange:NSMakeRange(ps6, pl6)]);
+                if (!fmt) { nestedMalformed = YES; return YES; }
                 if (fmt.itag == itag) {
                     // Keep the first match, but upgrade to an entry that carries xtags.
                     if (!result.found || (result.xtags.length == 0 && fmt.xtags.length > 0)) {
                         result.itag = fmt.itag; result.lastModified = fmt.lastModified;
-                        result.xtags = fmt.xtags; result.found = YES;
+                        result.xtags = fmt.xtags ?: [NSData data]; result.found = YES;
                     }
                 }
                 return YES;
             });
+            if (!innerParsed) nestedMalformed = YES;
             return YES;
         });
-        return NO; // only the first #5
+        if (!availParsed) nestedMalformed = YES;
+        return YES; // inspect every #5 candidate; some requests contain multiple configs
     });
+    if (!bodyParsed || nestedMalformed) return [YMSABRFormat new];
     return result;
 }
 
@@ -334,8 +367,9 @@ static YMSABRMediaHeader *SABRDecodeMediaHeader(const uint8_t *payload, NSUInteg
     NSData *msg = [NSData dataWithBytesNoCopy:(void *)payload length:size freeWhenDone:NO];
     YMSABRMediaHeader *h = [YMSABRMediaHeader new];
     const uint8_t *b = (const uint8_t *)msg.bytes; NSUInteger len = msg.length;
-    SABRIterateTopLevel(msg, ^BOOL(uint64_t f, int w, NSUInteger fs, NSUInteger fe, NSUInteger ps, NSUInteger pl) {
-        if (f == kSABRHdrHeaderId && w == kProtoWireVarint)         { uint64_t v=0; if (SABRReadProtoVarint(b,len,ps,&v)) h.headerId = v; }
+    __block BOOL hasHeaderId = NO;
+    BOOL parsed = SABRIterateTopLevel(msg, ^BOOL(uint64_t f, int w, NSUInteger fs, NSUInteger fe, NSUInteger ps, NSUInteger pl) {
+        if (f == kSABRHdrHeaderId && w == kProtoWireVarint)         { uint64_t v=0; if (SABRReadProtoVarint(b,len,ps,&v)) { h.headerId = v; hasHeaderId = YES; } }
         else if (f == kSABRHdrItag && w == kProtoWireVarint)        { uint64_t v=0; if (SABRReadProtoVarint(b,len,ps,&v)) h.itag = v; }
         else if (f == kSABRHdrIsInit && w == kProtoWireVarint)      { uint64_t v=0; if (SABRReadProtoVarint(b,len,ps,&v)) h.isInit = (v != 0); }
         else if (f == kSABRHdrSequence && w == kProtoWireVarint)    { uint64_t v=0; if (SABRReadProtoVarint(b,len,ps,&v)) h.sequence = v; }
@@ -359,21 +393,22 @@ static YMSABRMediaHeader *SABRDecodeMediaHeader(const uint8_t *payload, NSUInteg
         }
         return YES;
     });
-    return h;
+    return parsed && hasHeaderId ? h : nil;
 }
 
 // FORMAT_INITIALIZATION_METADATA (part 42): the authoritative end-of-track marker.
-static void SABRDecodeFormatInit(const uint8_t *payload, NSUInteger size, uint64_t *itag, uint64_t *endSeg, uint64_t *endTimeMs) {
+static BOOL SABRDecodeFormatInit(const uint8_t *payload, NSUInteger size, uint64_t *itag, uint64_t *endSeg, uint64_t *endTimeMs) {
     NSData *msg = [NSData dataWithBytesNoCopy:(void *)payload length:size freeWhenDone:NO];
     const uint8_t *b = (const uint8_t *)msg.bytes; NSUInteger len = msg.length;
     __block uint64_t it = 0;
-    SABRIterateTopLevel(msg, ^BOOL(uint64_t f, int w, NSUInteger fs, NSUInteger fe, NSUInteger ps, NSUInteger pl) {
+    BOOL parsed = SABRIterateTopLevel(msg, ^BOOL(uint64_t f, int w, NSUInteger fs, NSUInteger fe, NSUInteger ps, NSUInteger pl) {
         if (f == kSABRInitFormatId && w == kProtoWireLengthDelimited)          { YMSABRFormat *fmt = SABRParseFormatId([msg subdataWithRange:NSMakeRange(ps, pl)]); if (fmt.itag) it = fmt.itag; }
         else if (f == kSABRInitEndSegment && w == kProtoWireVarint)   { uint64_t v=0; if (SABRReadProtoVarint(b,len,ps,&v) && endSeg) *endSeg = v; }
         else if (f == kSABRInitEndTimeMs && w == kProtoWireVarint)    { uint64_t v=0; if (SABRReadProtoVarint(b,len,ps,&v) && endTimeMs) *endTimeMs = v; }
         return YES;
     });
     if (itag) *itag = it;
+    return parsed && it != 0;
 }
 
 #pragma mark - Per-track download state
@@ -385,7 +420,8 @@ static void SABRDecodeFormatInit(const uint8_t *payload, NSUInteger size, uint64
 @property (nonatomic, strong) NSURL *fileURL;
 @property (nonatomic, strong) NSFileHandle *handle;
 @property (nonatomic, assign) uint64_t downloadedMs;   // real total downloaded duration (sum of segment durations)
-@property (nonatomic, assign) uint64_t lastSequence;   // highest segment index written
+@property (nonatomic, assign) uint64_t lastSequence;   // highest segment index acknowledged
+@property (nonatomic, assign) BOOL hasLastSequence;    // sequence zero is a valid first segment
 // Per-round window of NEW segments (for the buffered_range we report each round —
 // the reference sends a delta window, not a cumulative 0..N range).
 @property (nonatomic, assign) uint64_t roundStartMs;
@@ -413,6 +449,7 @@ static NSData *gCapPlainBody;      // pre-Brotli body (from -HTTPBody)
 static NSDictionary *gCapHeaders;
 static NSTimeInterval gCapExpire;  // from the URL's expire= param
 static BOOL gSABRCancel;           // set to abort the active download loop (touched on SABRQueue)
+static BOOL gSABRActive;           // only one active download; cancelCurrent has single-session semantics
 
 static NSTimeInterval SABRExpireFromURL(NSURL *url) {
     for (NSURLQueryItem *item in [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO].queryItems)
@@ -460,6 +497,7 @@ static NSData *SABRBuildRequestBody(NSData *orig, YMSABRFormat *videoFmt, YMSABR
                                     NSArray<NSData *> *selectedFormats) {
     const uint8_t *b = (const uint8_t *)orig.bytes;
     NSMutableData *out = [NSMutableData data];
+    __block BOOL nestedStateFailed = NO;
     BOOL parsed = SABRIterateTopLevel(orig, ^BOOL(uint64_t field, int wire, NSUInteger fs, NSUInteger fe, NSUInteger ps, NSUInteger pl) {
         // Drop the fields we rebuild; copy everything else verbatim.
         if (field == kSABRReqSelectedFormats || field == kSABRReqBufferedRanges ||
@@ -468,13 +506,14 @@ static NSData *SABRBuildRequestBody(NSData *orig, YMSABRFormat *videoFmt, YMSABR
         if (field == kSABRReqClientAbrState && wire == 2) {
             // Override player_time_ms (#28) inside the ClientAbrState, keep the rest.
             NSData *state = SABRSetVarintField([orig subdataWithRange:NSMakeRange(ps, pl)], kSABRAbrStatePlayerTimeMs, playerTimeMs);
+            if (!state) { nestedStateFailed = YES; return NO; }
             SABRAppendBytesField(out, kSABRReqClientAbrState, state);
             return YES;
         }
         [out appendBytes:b + fs length:fe - fs];
         return YES;
     });
-    if (!parsed) return nil;
+    if (!parsed || nestedStateFailed) return nil;
 
     SABRAppendVarintField(out, kSABRReqPlayerTimeMs, playerTimeMs);
     if (audioFmt) SABRAppendBytesField(out, kSABRReqPreferredAudio, SABREncodeFormatId(audioFmt));
@@ -487,14 +526,15 @@ static NSData *SABRBuildRequestBody(NSData *orig, YMSABRFormat *videoFmt, YMSABR
 #pragma mark - Download engine (permanent)
 
 // One network round-trip: POST `body` uncompressed to the captured signed URL,
-// return the raw UMP response. Called ON SABRQueue (it reads gCapHeaders); the
-// NSURLSession completion runs on an arbitrary queue, so the caller's completion
+// return the raw UMP response. Called ON SABRQueue with an immutable per-download
+// header snapshot; the NSURLSession completion runs on an arbitrary queue, so the caller's completion
 // block must hop back to SABRQueue before touching shared state.
-static void SABRPostOnce(NSURL *url, NSData *body, void (^completion)(NSData *data, NSHTTPURLResponse *http, NSError *err)) {
+static void SABRPostOnce(NSURL *url, NSData *body, NSDictionary *headers,
+                         void (^completion)(NSData *data, NSHTTPURLResponse *http, NSError *err)) {
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.HTTPMethod = @"POST";
     req.HTTPBody = body;
-    [gCapHeaders enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
+    [headers enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
         if ([k caseInsensitiveCompare:@"Content-Encoding"] == NSOrderedSame) return; // no Brotli
         if ([k caseInsensitiveCompare:@"Content-Length"] == NSOrderedSame) return;   // session sets it
         [req setValue:v forHTTPHeaderField:k];
@@ -509,10 +549,12 @@ static void SABRPostOnce(NSURL *url, NSData *body, void (^completion)(NSData *da
 // Writes init segments (once) + media segments, updates each track's lastSequence,
 // downloaded duration, per-round window, and FORMAT_INIT markers, and reports any
 // redirect URL / reload flag via out-params.
-static void SABRIngestResponse(NSData *data, NSDictionary<NSNumber *, YMSABRTrack *> *tracks,
+static BOOL SABRIngestResponse(NSData *data, NSDictionary<NSNumber *, YMSABRTrack *> *tracks,
                                NSString **redirectURL, BOOL *reload) {
     NSMutableDictionary<NSNumber *, YMSABRMediaHeader *> *headers = [NSMutableDictionary dictionary]; // headerId -> header
+    NSMutableDictionary<NSNumber *, NSData *> *pendingMedia = [NSMutableDictionary dictionary]; // commit only on MEDIA_END
     __block NSString *redirect = nil; __block BOOL sawReload = NO;
+    __block BOOL malformedPart = NO;
 
     // Reset each track's per-round window; it's rebuilt from the real headers below.
     for (NSNumber *itag in tracks) {
@@ -520,32 +562,53 @@ static void SABRIngestResponse(NSData *data, NSDictionary<NSNumber *, YMSABRTrac
         t.roundHasMedia = NO; t.roundStartMs = 0; t.roundDurationMs = 0; t.roundFirstSeq = 0; t.roundLastSeq = 0;
     }
 
-    SABRParseUMP(data, ^(uint64_t type, const uint8_t *payload, NSUInteger size) {
+    NSUInteger parsedBytes = 0;
+    BOOL parsedCleanly = SABRParseUMP(data, ^(uint64_t type, const uint8_t *payload, NSUInteger size) {
         if (type == SABRPartMediaHeader) {
             YMSABRMediaHeader *h = SABRDecodeMediaHeader(payload, size);
-            headers[@(h.headerId)] = h;
+            if (!h) malformedPart = YES;
+            else headers[@(h.headerId)] = h;
         } else if (type == SABRPartMedia && size > 0) {
             uint64_t hid = 0; NSUInteger hc = SABRReadUMPVarint(payload, size, 0, &hid);
-            if (hc == 0 || hc > size) return;
+            if (hc == 0 || hc > size) { malformedPart = YES; return; }
             YMSABRMediaHeader *h = headers[@(hid)];
             YMSABRTrack *track = h ? tracks[@(h.itag)] : nil;
             if (!track) return; // media for a format we're not collecting
+            NSData *mediaBytes = [NSData dataWithBytes:payload + hc length:size - hc];
             if (h.isInit) {
-                if (!track.initWritten) { [track.handle writeData:[NSData dataWithBytes:payload + hc length:size - hc]]; track.bytesWritten += size - hc; track.initWritten = YES; }
+                if (!track.initWritten) {
+                    [track.handle writeData:mediaBytes];
+                    track.bytesWritten += mediaBytes.length;
+                    track.initWritten = YES;
+                }
                 return;
             }
-            // A segment can arrive more than once (same sequence, different headerId)
-            // when pacing changes; only sequences beyond the high-water mark are new.
-            // Writing a duplicate would corrupt the elementary stream.
-            if (h.sequence <= track.lastSequence) return;
-            [track.handle writeData:[NSData dataWithBytes:payload + hc length:size - hc]];
-            track.bytesWritten += size - hc;
+            // Hold media bytes until MEDIA_END confirms this header's segment.
+            if (!track.hasLastSequence || h.sequence > track.lastSequence) {
+                NSData *previous = pendingMedia[@(hid)];
+                if (previous.length) {
+                    NSMutableData *combined = [previous mutableCopy];
+                    [combined appendData:mediaBytes];
+                    pendingMedia[@(hid)] = combined;
+                } else {
+                    pendingMedia[@(hid)] = mediaBytes;
+                }
+            }
         } else if (type == SABRPartMediaEnd && size > 0) {
-            YMSABRMediaHeader *h = headers[@(payload[0])];
+            uint64_t headerId = 0;
+            NSUInteger headerIdBytes = SABRReadUMPVarint(payload, size, 0, &headerId);
+            if (!headerIdBytes || headerIdBytes > size) { malformedPart = YES; return; }
+            YMSABRMediaHeader *h = headers[@(headerId)];
             YMSABRTrack *track = h ? tracks[@(h.itag)] : nil;
             if (!track || h.isInit) return;
-            if (h.sequence <= track.lastSequence) return; // duplicate segment: don't double-count
+            NSData *mediaBytes = pendingMedia[@(headerId)];
+            [pendingMedia removeObjectForKey:@(headerId)];
+            if (!mediaBytes) return;
+            if (track.hasLastSequence && h.sequence <= track.lastSequence) return; // duplicate segment
+            [track.handle writeData:mediaBytes];
+            track.bytesWritten += mediaBytes.length;
             track.lastSequence = h.sequence;
+            track.hasLastSequence = YES;
             track.downloadedMs += h.durationMs;           // real total from #15-derived duration
             // Extend this round's contiguous window with the segment's real timing.
             if (!track.roundHasMedia) { track.roundHasMedia = YES; track.roundStartMs = h.startMs; track.roundFirstSeq = h.sequence; }
@@ -553,23 +616,26 @@ static void SABRIngestResponse(NSData *data, NSDictionary<NSNumber *, YMSABRTrac
             track.roundLastSeq = h.sequence;
         } else if (type == SABRPartFormatInit) {
             uint64_t it = 0, endSeg = 0, endMs = 0;
-            SABRDecodeFormatInit(payload, size, &it, &endSeg, &endMs);
+            if (!SABRDecodeFormatInit(payload, size, &it, &endSeg, &endMs)) { malformedPart = YES; return; }
             YMSABRTrack *track = tracks[@(it)];
             if (track) { if (endSeg) track.endSegment = endSeg; if (endMs) track.endTimeMs = endMs; }
         } else if (type == SABRPartRedirect) {
             NSData *msg = [NSData dataWithBytesNoCopy:(void *)payload length:size freeWhenDone:NO];
-            SABRIterateTopLevel(msg, ^BOOL(uint64_t f, int w, NSUInteger fs, NSUInteger fe, NSUInteger ps, NSUInteger pl) {
+            BOOL redirectParsed = SABRIterateTopLevel(msg, ^BOOL(uint64_t f, int w, NSUInteger fs, NSUInteger fe, NSUInteger ps, NSUInteger pl) {
                 // -copy detaches from the transient no-copy payload.
-                if (f == kSABRRedirectURL && w == kProtoWireLengthDelimited) redirect = [[[NSString alloc] initWithData:[msg subdataWithRange:NSMakeRange(ps, pl)] encoding:NSUTF8StringEncoding] copy];
-                return NO;
+                if (!redirect && f == kSABRRedirectURL && w == kProtoWireLengthDelimited)
+                    redirect = [[[NSString alloc] initWithData:[msg subdataWithRange:NSMakeRange(ps, pl)] encoding:NSUTF8StringEncoding] copy];
+                return YES;
             });
+            if (!redirectParsed || (redirect && ![NSURL URLWithString:redirect])) malformedPart = YES;
         } else if (type == SABRPartReload) {
             sawReload = YES;
         }
-    });
+    }, &parsedBytes);
 
     if (redirectURL) *redirectURL = redirect;
     if (reload) *reload = sawReload;
+    return parsedCleanly && parsedBytes == data.length && !malformedPart;
 }
 
 // A track is complete once it has reached its last segment (authoritative), or its
@@ -603,22 +669,44 @@ static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
                             void (^progress)(float fraction, unsigned long long bytesDownloaded, BOOL isAudio),
                             void (^completion)(NSURL *videoURL, NSURL *audioURL, NSString *err)) {
     dispatch_async(SABRQueue(), ^{
+        if (gSABRActive) {
+            dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(nil, nil, @"A SABR download is already active."); });
+            return;
+        }
         if (!gCapURL || !gCapPlainBody.length) {
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, nil, @"No request captured yet — play the video for a few seconds first."); });
+            dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(nil, nil, @"No request captured yet — play the video for a few seconds first."); });
+            return;
+        }
+        // Snapshot the complete captured request. A later playback capture must never
+        // mix a new video's body/headers with this download's signed URL.
+        NSURL *sessionURL = [gCapURL copy];
+        NSData *sessionBody = [gCapPlainBody copy];
+        NSDictionary *sessionHeaders = [gCapHeaders copy] ?: @{};
+        NSTimeInterval sessionExpire = gCapExpire;
+        if (sessionExpire > 0 && [[NSDate date] timeIntervalSince1970] >= sessionExpire) {
+            dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(nil, nil, @"Captured SABR request has expired — play the video again."); });
             return;
         }
         BOOL wantVideo = videoItag != 0;
-        YMSABRFormat *videoFmt = wantVideo ? SABRResolveFormat(gCapPlainBody, videoItag) : nil;
-        YMSABRFormat *audioFmt = SABRResolveFormat(gCapPlainBody, audioItag);
+        YMSABRFormat *videoFmt = wantVideo ? SABRResolveFormat(sessionBody, videoItag) : nil;
+        YMSABRFormat *audioFmt = SABRResolveFormat(sessionBody, audioItag);
         if ((wantVideo && !videoFmt.found) || !audioFmt.found) {
             NSString *videoState = !wantVideo ? @"n/a" : (videoFmt.found ? @"ok" : @"missing");
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, nil, [NSString stringWithFormat:@"format not available (video %llu:%@, audio %llu:%@)", videoItag, videoState, audioItag, audioFmt.found?@"ok":@"missing"]); });
+            dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(nil, nil, [NSString stringWithFormat:@"format not available (video %llu:%@, audio %llu:%@)", videoItag, videoState, audioItag, audioFmt.found?@"ok":@"missing"]); });
             return;
         }
 
+        gSABRActive = YES;
         gSABRCancel = NO;
         YMSABRTrack *videoTrack = wantVideo ? SABRMakeTrack(videoFmt, @"mp4") : nil;
         YMSABRTrack *audioTrack = SABRMakeTrack(audioFmt, @"m4a");
+        if ((wantVideo && !videoTrack.handle) || !audioTrack.handle) {
+            if (videoTrack.fileURL) [[NSFileManager defaultManager] removeItemAtURL:videoTrack.fileURL error:nil];
+            if (audioTrack.fileURL) [[NSFileManager defaultManager] removeItemAtURL:audioTrack.fileURL error:nil];
+            gSABRActive = NO;
+            dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(nil, nil, @"Could not create temporary download files."); });
+            return;
+        }
         // Ordered [video?, audio]; `mainTrack` (first = video when present, else audio)
         // drives player_time, matching the reference's "drive off the main format".
         NSArray<YMSABRTrack *> *trackList = wantVideo ? @[videoTrack, audioTrack] : @[audioTrack];
@@ -629,7 +717,8 @@ static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
         __block int requestCount = 0;
         __block int emptyRounds = 0;   // consecutive rounds with no new media (SABR may send policy-only rounds)
         __block BOOL finished = NO;
-        __block NSURL *currentURL = gCapURL;
+        __block NSURL *currentURL = sessionURL;
+        __block NSTimeInterval currentExpire = sessionExpire;
         // Recursive loop across async network callbacks: hold the block in a heap box
         // and recurse through it (a direct capture is an ARC retain-cycle error);
         // `finish` empties the box to free the loop.
@@ -638,18 +727,33 @@ static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
         void (^finish)(NSString *) = ^(NSString *err) {
             if (finished) return;   // idempotent: never double-close / double-complete
             finished = YES;
+            gSABRActive = NO;
             [box removeAllObjects];
-            for (YMSABRTrack *t in trackList) [t.handle closeFile];
-            if (err) { // failed/cancelled → don't leave partial files behind
+            NSString *finalError = err;
+            if (!finalError) {
+                for (YMSABRTrack *t in trackList) {
+                    if (!t.handle || !t.initWritten || t.bytesWritten == 0) {
+                        finalError = @"SABR finished without a valid initialization segment and media data.";
+                        break;
+                    }
+                }
+            }
+            for (YMSABRTrack *t in trackList) if (t.handle) [t.handle closeFile];
+            if (finalError) { // failed/cancelled → don't leave partial files behind
                 for (YMSABRTrack *t in trackList) [[NSFileManager defaultManager] removeItemAtURL:t.fileURL error:nil];
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (err) completion(nil, nil, err);
+                if (!completion) return;
+                if (finalError) completion(nil, nil, finalError);
                 else completion(videoTrack.fileURL, audioTrack.fileURL, nil);
             });
         };
         void (^round)(void) = ^{
             if (gSABRCancel) { finish(@"cancelled"); return; }
+            if (currentExpire > 0 && [[NSDate date] timeIntervalSince1970] >= currentExpire) {
+                finish(@"captured SABR request expired during download");
+                return;
+            }
             if (requestCount++ >= kSABRMaxRequests) { finish(@"exceeded request cap"); return; }
 
             // Each requested format stays in its preferred field (#16/#17) for the whole
@@ -666,16 +770,16 @@ static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
                 if (t.roundHasMedia) {
                     [buffered addObject:SABREncodeBufferedRange(t.format, t.roundFirstSeq, t.roundLastSeq, t.roundStartMs, t.roundDurationMs)];
                 }
-                if (t.lastSequence > 0) [selected addObject:SABREncodeFormatId(t.format)];
+                if (t.hasLastSequence) [selected addObject:SABREncodeFormatId(t.format)];
             }
             // Drive player_time off the main track's real downloaded total (video when
             // present, else audio). The playhead stays at/ahead of each track's buffered
             // edge and pulls the remaining segments forward.
             uint64_t driveTime = mainTrack.downloadedMs;
-            NSData *body = SABRBuildRequestBody(gCapPlainBody, videoFmt, audioFmt, driveTime, buffered, selected);
+            NSData *body = SABRBuildRequestBody(sessionBody, videoFmt, audioFmt, driveTime, buffered, selected);
             if (!body) { finish(@"failed to build request body"); return; }
 
-            SABRPostOnce(currentURL, body, ^(NSData *data, NSHTTPURLResponse *http, NSError *err) {
+            SABRPostOnce(currentURL, body, sessionHeaders, ^(NSData *data, NSHTTPURLResponse *http, NSError *err) {
                 dispatch_async(SABRQueue(), ^{
                     if (err || !http) { finish([NSString stringWithFormat:@"network error: %@", err.localizedDescription ?: @"no response"]); return; }
                     if (http.statusCode != 200 || !data.length) { finish([NSString stringWithFormat:@"HTTP %ld (%lu bytes)", (long)http.statusCode, (unsigned long)data.length]); return; }
@@ -683,10 +787,20 @@ static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
                     NSMutableDictionary<NSNumber *, NSNumber *> *beforeSeq = [NSMutableDictionary dictionary];
                     for (YMSABRTrack *t in trackList) beforeSeq[@(t.format.itag)] = @(t.lastSequence);
                     NSString *redirect = nil; BOOL reload = NO;
-                    SABRIngestResponse(data, tracks, &redirect, &reload);
+                    if (!SABRIngestResponse(data, tracks, &redirect, &reload)) {
+                        finish(@"malformed or truncated UMP response");
+                        return;
+                    }
 
                     if (reload) { finish(@"session expired (RELOAD) — replay the video and try again"); return; }
-                    if (redirect.length) currentURL = [NSURL URLWithString:redirect] ?: currentURL;
+                    if (redirect.length) {
+                        NSURL *redirectURL = [NSURL URLWithString:redirect];
+                        if (redirectURL) {
+                            currentURL = redirectURL;
+                            NSTimeInterval redirectExpire = SABRExpireFromURL(redirectURL);
+                            if (redirectExpire > 0) currentExpire = redirectExpire;
+                        }
+                    }
 
                     BOOL allDone = YES; float fracSum = 0; unsigned long long bytesTotal = 0;
                     for (YMSABRTrack *t in trackList) {
@@ -735,7 +849,7 @@ static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
     // videoItag 0 → audio-only; deliver just the audio file.
     SABRRunDownload(0, (uint64_t)audioItag,
         ^(float f, unsigned long long bytes, BOOL isAudio) { if (progress) dispatch_async(dispatch_get_main_queue(), ^{ progress(f, bytes); }); },
-        ^(NSURL *videoURL, NSURL *audioURL, NSString *err) { completion(audioURL, err); });
+        ^(NSURL *videoURL, NSURL *audioURL, NSString *err) { if (completion) completion(audioURL, err); });
 }
 + (void)cancelCurrent {
     dispatch_async(SABRQueue(), ^{ gSABRCancel = YES; }); // loop aborts at its next round
