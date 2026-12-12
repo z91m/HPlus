@@ -1,6 +1,6 @@
 // Perferences and headers
 // For Tweak.x
-#import <YouTubeHeader/_ASDisplayView.h>
+#import "ASDisplayView.h"
 #import <YouTubeHeader/YTIIcon.h>
 #import <YouTubeHeader/YTRightNavigationButtons.h>
 #import <YouTubeHeader/YTIElementRenderer.h>
