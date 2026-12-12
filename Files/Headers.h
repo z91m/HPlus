@@ -19,7 +19,6 @@
 #import <YouTubeHeader/YTVideoQualitySwitchRedesignedController.h>
 #import <YouTubeHeader/YTInnerTubeCollectionViewController.h>
 #import <YouTubeHeader/YTIShowFullscreenInterstitialCommand.h>
-#import <YouTubeHeader/YTISectionListRenderer.h>
 #import <YouTubeHeader/YTIShelfRenderer.h>
 #import <YouTubeHeader/YTIWatchNextResponse.h>
 #import <YouTubeHeader/YTPlayerOverlay.h>
@@ -77,8 +76,6 @@
 #import <YouTubeHeader/YTSettingsSectionItemManager.h>
 #import <YouTubeHeader/YTSettingsViewController.h>
 #import <YouTubeHeader/YTSettingsSectionController.h>
-#import <YouTubeHeader/YTSearchableSettingsViewController.h>
-#import <YouTubeHeader/YTUIUtils.h>
 #import <UserNotifications/UserNotifications.h>
 
 #define DownloadFix @"HPlusDownloadFix"
