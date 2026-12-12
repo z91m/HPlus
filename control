@@ -2,7 +2,7 @@ Package: com.hplus.tweak
 Name: HPlus
 Version: 1.0.0
 Architecture: iphoneos-arm
-Description: A lightweight YouTube enhancer
+Description: Modular YouTube iOS tweak.
 Maintainer: HPlus
 Author: HPlus
 Section: Tweaks
