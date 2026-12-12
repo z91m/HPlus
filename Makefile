@@ -7,7 +7,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME := HPlus
 
-HPlus_FILES := $(wildcard File/*.x)
+HPlus_FILES := $(wildcard Files/*.x)
 HPlus_INSTALL_PATH = /Library/MobileSubstrate/DynamicLibraries
 HPlus_CFLAGS := -fobjc-arc
 HPlus_FRAMEWORKS := UIKit Foundation QuartzCore Photos
