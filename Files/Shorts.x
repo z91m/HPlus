@@ -112,7 +112,7 @@ static BOOL isFullscreenEnabled = NO;
             [self removeFromSuperview];
         }
     } else if (IS_ENABLED(HideShortsSubbar)) {
-        UIView *subbar = [self valueForKey:@"_pausedStateCarouselView"];
+        UIView *subbar = [self valueForKey:@"_carouselView"];
         if (subbar && subbar.superview) {
             [subbar removeFromSuperview];
         }
@@ -155,7 +155,7 @@ static void HPlusAddShortsButtons(UIView *self, NSString *iden) {
         @"decorated-avatar-id": @(IS_ENABLED(RemoveShortsChannelName)),
         @"id.sponsor_button": @(IS_ENABLED(RemoveShortsChannelName)),
         @"id.reel_sponsor_button": @(IS_ENABLED(RemoveShortsChannelName)),
-        @"eml.avatar_stack": @(IS_ENABLED(RemoveShortsChannelName)),
+        @"avatar_stack.eml": @(IS_ENABLED(RemoveShortsChannelName)),
         @"id.reel_multi_format_link": @(IS_ENABLED(RemoveShortsRelatedVideo)),
         @"eml.shorts-video-title": @(IS_ENABLED(RemoveShortsTitleButton)),
         @"id.playlist.save_playlist": @(IS_ENABLED(RemoveShortsSaveButton)),
@@ -224,6 +224,7 @@ static void HPlusFilterShortsDisclosure(_ASDisplayView *self, NSString *iden) {
     NSDictionary *elements = @{
         @"product_sticker.main_target": @(IS_ENABLED(HideShortsProducts)),
         @"product_sticker.secondary_target": @(IS_ENABLED(HideShortsProducts)),
+        @"product_sticker.chevron_action": @(IS_ENABLED(HideShortsProducts)),
         @"id.elements.components.suggested_action": @(IS_ENABLED(HideShortsRecbar))
     };
     if ([elements[iden] boolValue]) {
@@ -243,12 +244,19 @@ static void HPlusFilterShortsDisclosure(_ASDisplayView *self, NSString *iden) {
 %end
 
 %hook YTAppDelegate
-- (void)appDidBecomeActive {
+- (void)sceneDidBecomeActive:(id)scene {
     %orig;
-    if ((isFullscreenEnabled && IS_ENABLED(FullScreenShorts)) || (isShortsOnlyOn && IS_ENABLED(ShortsOnly))) {
-        [[self valueForKey:@"_appViewController"] performSelector:@selector(hidePivotBar)];
+
+    if ((isFullscreenEnabled && IS_ENABLED(FullScreenShorts)) ||
+        (isShortsOnlyOn && IS_ENABLED(ShortsOnly))) {
+        id appVC = [self valueForKey:@"_appViewController"];
+
+        if ([appVC respondsToSelector:@selector(hidePivotBar)]) {
+            [appVC performSelector:@selector(hidePivotBar)];
+        }
     }
 }
+
 %end
 
 %hook YTReelWatchPlaybackOverlayView
