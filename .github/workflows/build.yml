@@ -1,128 +1,144 @@
 name: Build HPlus
+
 on:
   push:
-    branches: [ "main" ]
+    branches: ["main"]
   workflow_dispatch:
     inputs:
       branch:
-        description: 'Branch to build from'
+        description: "Branch to build from"
         required: true
-        default: 'main'
-   
+        default: "main"
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build HPlus & Upload Separate Files
+    name: Build HPlus
     runs-on: macos-latest
     permissions:
-      contents: write
+      contents: read
 
     steps:
-      - name: Checkout Current Repository
+      - name: Checkout HPlus
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.branch }}
+          ref: ${{ inputs.branch || github.ref_name }}
           path: HPlus
 
       - name: Install dependencies
         run: brew install make ldid dpkg
 
-      - name: Set PATH environment variables
+      - name: Configure environment
         run: |
-          echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
-          echo "THEOS=${{ github.workspace }}/theos" >> $GITHUB_ENV
-
-      - name: Set Theos commit
-        run: |
-          echo "THEOS_COMMIT=88506b2" >> $GITHUB_ENV
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "THEOS=$GITHUB_WORKSPACE/theos" >> "$GITHUB_ENV"
 
       - name: Cache Theos
         id: cache-theos
         uses: actions/cache@v6
         with:
           path: theos
-          key: HPlus-26.5-SDK-${{ env.THEOS_COMMIT }}
+          key: HPlus-Theos-latest-iOS-SDK-26.5
 
       - name: Setup Theos
-        if: ${{ steps.cache-theos.outputs.cache-hit != 'true' }}
-        run: |
-            git clone --quiet --recurse-submodules https://github.com/roothide/theos.git
-            cd theos
-            git checkout 88506b2
-            git submodule update --init --recursive
-            cd ..
-            git clone --quiet --depth=1 -n --filter=tree:0 https://github.com/Tonwalter888/iOS-SDKs.git
-            cd iOS-SDKs
-            git sparse-checkout set --no-cone iPhoneOS26.5.sdk
-            git checkout --quiet
-            mv *.sdk "$THEOS/sdks"
-            
-      - name: Clone headers
-        run: |
-          if [ ! -d "$THEOS/include/YouTubeHeader" ]; then
-            git clone --quiet --depth=1 https://github.com/PoomSmart/YouTubeHeader.git "$THEOS/include/YouTubeHeader"
-          else
-            cd $THEOS/include/YouTubeHeader
-            git pull --quiet --force
-            cd ${{ github.workspace }}
-          fi
-          
-          if [ ! -d "$THEOS/include/PSHeader" ]; then
-            git clone --quiet --depth=1 https://github.com/PoomSmart/PSHeader.git "$THEOS/include/PSHeader"
-          else
-            cd $THEOS/include/PSHeader
-            git pull --quiet --force
-            cd ${{ github.workspace }}
-          fi
-
-      - name: Fix Theos od broken pipe issue
-        run: sed -i '' 's/od -c "$i" | head/od -c "$i" 2>\/dev\/null | head/g' $THEOS/bin/convert_xml_plist.sh || true
-
-      - name: Build and Extract Files
+        if: steps.cache-theos.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          # 1. استخراج رقم الإصدار
-          VERSION=$(grep '^Version:' HPlus/control | cut -d ' ' -f2)
-          echo "HPLUS_VERSION=$VERSION" >> $GITHUB_ENV
+          set -Eeuo pipefail
+          trap 'echo "::error::Setup Theos failed at line $LINENO: $BASH_COMMAND"' ERR
 
-          # 2. ضغط ملفات المشروع كملف ZIP مستقل مباشرة في المجلد الرئيسي للعمل
-          cd ${{ github.workspace }}
-          zip -r "HPlus_Source_Code_${VERSION}.zip" HPlus -x "HPlus/.git/*" "HPlus/.theos/*" "HPlus/packages/*"
+          git clone --quiet --recurse-submodules \
+            https://github.com/roothide/theos.git theos
 
-          # 3. الانتقال لمجلد HPlus للبناء واستخراج الـ dylib
-          cd HPlus
-          make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
-          DEB_FILE=$(ls packages/*.deb | head -n 1)
-          mkdir -p temp_extracted
-          dpkg-deb -x "$DEB_FILE" temp_extracted
-          FOUND_DYLIB=$(find temp_extracted -name "*.dylib" | head -n 1)
-          
-          if [ -n "$FOUND_DYLIB" ]; then
-            # نسخ ملف الـ dylib باسم HPlus.dylib مباشرة إلى المجلد الرئيسي للعمل
-            cp "$FOUND_DYLIB" "${{ github.workspace }}/HPlus.dylib"
+          cd theos
+          git submodule update --init --recursive
+          cd "$GITHUB_WORKSPACE"
+
+          git clone --quiet --depth=1 -n --filter=tree:0 \
+            https://github.com/Tonwalter888/iOS-SDKs.git iOS-SDKs
+
+          cd iOS-SDKs
+          git sparse-checkout set --no-cone iPhoneOS26.5.sdk
+          git checkout --quiet
+
+          mkdir -p "$THEOS/sdks"
+          mv ./*.sdk "$THEOS/sdks/"
+          cd "$GITHUB_WORKSPACE"
+          rm -rf iOS-SDKs
+
+      - name: Fix Theos plist script
+        shell: bash
+        run: |
+          if [ -f "$THEOS/bin/convert_xml_plist.sh" ]; then
+            sed -i '' \
+              's/od -c "$i" | head/od -c "$i" 2>\/dev\/null | head/g' \
+              "$THEOS/bin/convert_xml_plist.sh" || true
           fi
-          rm -rf temp_extracted
+
+      - name: Build HPlus
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'echo "::error::Build HPlus failed at line $LINENO: $BASH_COMMAND"' ERR
+
+          cd "$GITHUB_WORKSPACE/HPlus"
+
+          echo "Checking Theos..."
+          if [ ! -f "$THEOS/makefiles/common.mk" ]; then
+            echo "::error::Theos is missing or incomplete: $THEOS"
+            exit 1
+          fi
+
+          VERSION=$(awk '/^Version:/ {print $2; exit}' control)
+          VERSION=${VERSION:-0.1.0}
+          echo "HPlus_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+          echo "Cleaning previous build..."
           make clean
 
-      - name: Upload Artifacts
+          echo "Building package..."
+          make package DEBUG=0 FINALPACKAGE=1
+
+          echo "Locating Debian package..."
+          DEB_FILE=$(find packages -name '*.deb' -print -quit)
+
+          if [ -z "$DEB_FILE" ]; then
+            echo "::error::No .deb package was generated"
+            exit 1
+          fi
+
+          mkdir -p extracted
+          dpkg-deb -x "$DEB_FILE" extracted
+
+          echo "Locating dynamic library..."
+          DYLIB=$(find extracted -name '*.dylib' -print -quit)
+
+          if [ -z "$DYLIB" ]; then
+            echo "::error::No .dylib found in the generated package"
+            exit 1
+          fi
+
+          cp "$DYLIB" "$GITHUB_WORKSPACE/HPlus.dylib"
+
+          cd "$GITHUB_WORKSPACE"
+
+          zip -r "HPlus_Source_${VERSION}.zip" HPlus \
+            -x "HPlus/.git/*" \
+               "HPlus/.theos/*" \
+               "HPlus/packages/*" \
+               "HPlus/extracted/*"
+
+          echo "Build completed successfully."
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
-         name: HPlus v${{ env.HPLUS_VERSION }}
-         path: |
-           ${{ github.workspace }}/HPlus.dylib
-           ${{ github.workspace }}/HPlus_Source_Code_*.zip
-         if-no-files-found: error
-         overwrite: true
-
-      - name: Create a draft release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: v${{ env.HPLUS_VERSION }}
-          name: v${{ env.HPLUS_VERSION }} 
-          files: |
+          name: HPlus-${{ env.HPlus_VERSION }}
+          path: |
             HPlus.dylib
-            HPlus_Source_Code_*.zip
-          draft: true
+            HPlus_Source_*.zip
+          if-no-files-found: error
+          overwrite: true
