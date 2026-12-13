@@ -340,7 +340,7 @@ typedef NS_ENUM(NSUInteger, GestureSection) {
 - (void)HPlusReloadTabBar:(id)arg;
 @end
 
-@interface YTReelWatchPlaybackOverlayView : UIView <UIGestureRecognizerDelegate>
+@interface YTReelWatchPlaybackOverlayView (HPlus) <UIGestureRecognizerDelegate>
 @property (nonatomic, retain) UIPinchGestureRecognizer *HPlusFullscreenGesture;
 @end
 
@@ -411,7 +411,7 @@ typedef NS_ENUM(NSUInteger, GestureSection) {
 @interface YTRelatedVideosView : UIView
 @end
 
-@interface YTAutoplayAutonavController : NSObject
+@interface YTAutoplayAutonavController (HPlus)
 - (void)setLoopMode:(NSInteger)loopMode;
 @end
 
@@ -481,7 +481,7 @@ typedef NS_ENUM(NSUInteger, GestureSection) {
 @property (nonatomic, copy, readwrite) NSArray *backgroundEffects;
 @end
 
-@interface YTAppDelegate : UIResponder
+@interface YTAppDelegate (HPlus)
 - (void)HPlusAutoClearCache;
 @end
 
