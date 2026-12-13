@@ -1,12 +1,9 @@
 // Perferences and headers
-#import <YouTubeHeader/YouTubeHeader.h>
-// For Tweak.x
+#import "YouTubeHeader.h"
 #import <MediaPlayer/MediaPlayer.h>
 #import <dlfcn.h>
 #import <SystemConfiguration/SystemConfiguration.h>
 #import <netinet/in.h>
-
-// For Settings.x and SponsorBlockSettings.x
 #import <roothide.h>
 #import <UserNotifications/UserNotifications.h>
 
