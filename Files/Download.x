@@ -2315,49 +2315,139 @@ static UIImage *HPlusExtractPostImage(UIView *cellView) {
 
 %end
 
+
 %hook YTReelWatchPlaybackOverlayView
 
-- (void)layoutSubviews {
-    %orig;
-    if (!IS_ENABLED(AddDownloadToShorts)) return;
-    YTQTMButton *downloadBtn = (YTQTMButton *)[self viewWithTag:1501];
-    if (!downloadBtn) {
-        UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightMedium];
-        UIImage *icon = [[UIImage systemImageNamed:@"arrowshape.down.circle" withConfiguration:config] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-        downloadBtn = [%c(YTQTMButton) iconButton];
-        [downloadBtn setImage:icon forState:UIControlStateNormal];
-        downloadBtn.tintColor = [UIColor whiteColor];
-        downloadBtn.exclusiveTouch = YES;
-        downloadBtn.tag = 1501;
-        [downloadBtn addTarget:self action:@selector(didTapHPlusShortsDownload:) forControlEvents:UIControlEventTouchUpInside];
-        [downloadBtn enableNewTouchFeedback];
-        [self addSubview:downloadBtn];
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *downloadBtn = [self viewWithTag:1501];
+
+    if (downloadBtn && !downloadBtn.hidden) {
+        CGPoint buttonPoint = [self convertPoint:point toView:downloadBtn];
+
+        if ([downloadBtn pointInside:buttonPoint withEvent:event]) {
+            return YES;
+        }
     }
-    CGFloat btnWidth = 64.0;
-    CGFloat btnHeight = 60.0;
-    YTReelElementAsyncComponentView *pov = nil;
-    @try {
-        pov = [self valueForKey:@"_playerOverlayView"];
-    } @catch (...) {}
-    YTReelElementAsyncComponentView *actionBar = [self valueForKey:@"_actionBarComponentView"];
-    CGFloat X = [UIScreen mainScreen].bounds.size.width - actionBar.frame.origin.x - btnWidth;
-    CGFloat Y = 0.0;
-    if (pov == nil) {
-        Y = actionBar.frame.origin.y - 76.0;
-        btnHeight = btnHeight + 16.0;
-    } else {
-        Y = pov.frame.origin.y - 60.0;
-    }
-    downloadBtn.frame = CGRectMake(X, Y, btnWidth, btnHeight);
-    [self bringSubviewToFront:downloadBtn];
+
+    return %orig;
 }
 
 %new
 - (void)didTapHPlusShortsDownload:(YTQTMButton *)button {
-    YTShortsPlayerViewController *shortsPlayerView = (YTShortsPlayerViewController *)self._viewControllerForAncestor;
-    YTPlayerViewController *player = (YTPlayerViewController *)shortsPlayerView.childViewControllers[0];
+    YTShortsPlayerViewController *shortsPlayerView =
+        (YTShortsPlayerViewController *)self._viewControllerForAncestor;
+
+    YTPlayerViewController *player =
+        (YTPlayerViewController *)shortsPlayerView.childViewControllers[0];
+
     UIViewController *presenter = HPlusPresenterForSender(button, player);
+
     HPlusShowDownloadManager(player, presenter, button, YES);
+}
+
+%end
+
+%hook YTReelElementAsyncComponentView
+
+- (void)layoutSubviews {
+    %orig;
+
+    if (!IS_ENABLED(AddDownloadToShorts)) return;
+
+    YTReelWatchPlaybackOverlayView *overlay = nil;
+    UIView *ancestor = self;
+
+    while (ancestor) {
+        if ([ancestor isKindOfClass:%c(YTReelWatchPlaybackOverlayView)]) {
+            overlay = (YTReelWatchPlaybackOverlayView *)ancestor;
+            break;
+        }
+
+        ancestor = ancestor.superview;
+    }
+
+    if (!overlay) return;
+
+    id actionBar = nil;
+
+    @try {
+        actionBar = [overlay valueForKey:@"_actionBarComponentView"];
+    } @catch (NSException *exception) {
+        actionBar = nil;
+    }
+
+    if (actionBar != self) return;
+
+    YTQTMButton *downloadBtn =
+        (YTQTMButton *)[overlay viewWithTag:1501];
+
+    if (!downloadBtn) {
+        UIImageSymbolConfiguration *config =
+            [UIImageSymbolConfiguration configurationWithPointSize:20
+                                                             weight:UIImageSymbolWeightMedium];
+
+        UIImage *icon = [[UIImage systemImageNamed:@"arrowshape.down.circle"
+                                  withConfiguration:config]
+                         imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+
+        downloadBtn = [%c(YTQTMButton) iconButton];
+
+        if (!downloadBtn) return;
+
+        [downloadBtn setImage:icon forState:UIControlStateNormal];
+
+        downloadBtn.tintColor = [UIColor whiteColor];
+        downloadBtn.exclusiveTouch = YES;
+        downloadBtn.userInteractionEnabled = YES;
+        downloadBtn.tag = 1501;
+
+        [downloadBtn addTarget:overlay
+                        action:@selector(didTapHPlusShortsDownload:)
+              forControlEvents:UIControlEventTouchUpInside];
+
+        if ([downloadBtn respondsToSelector:@selector(enableNewTouchFeedback)]) {
+            [downloadBtn enableNewTouchFeedback];
+        }
+
+        [overlay addSubview:downloadBtn];
+    }
+
+    overlay.clipsToBounds = NO;
+
+    CGRect actionBarFrame =
+        [self convertRect:self.bounds toView:overlay];
+
+    CGFloat btnWidth = 64.0;
+    CGFloat btnHeight = 60.0;
+
+    CGFloat X = CGRectGetWidth(overlay.bounds)
+              - CGRectGetMinX(actionBarFrame)
+              - btnWidth;
+
+    CGFloat Y = 0.0;
+
+    YTReelElementAsyncComponentView *playerOverlay = nil;
+
+    @try {
+        playerOverlay = [overlay valueForKey:@"_playerOverlayView"];
+    } @catch (NSException *exception) {
+        playerOverlay = nil;
+    }
+
+    if (playerOverlay) {
+        CGRect playerOverlayFrame =
+            [playerOverlay convertRect:playerOverlay.bounds toView:overlay];
+
+        Y = CGRectGetMinY(playerOverlayFrame) - 60.0;
+    } else {
+        Y = CGRectGetMinY(actionBarFrame) - 76.0;
+        btnHeight += 16.0;
+    }
+
+    downloadBtn.hidden = NO;
+    downloadBtn.frame = CGRectMake(X, Y, btnWidth, btnHeight);
+
+    [overlay bringSubviewToFront:downloadBtn];
 }
 
 %end
